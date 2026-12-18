@@ -8,15 +8,39 @@
 import Router from '../../utils/Router.ts'
 import { MESSENGER, PROFILE, SIGNIN } from '../../utils/constants.ts'
 import { TransportError } from '../../utils/HTTPTransport.ts'
+import store from '../../utils/Store.ts'
 import { authPort } from './api/index.ts'
 import type { AuthPort, SignInRequest, SignUpRequest } from './ports.ts'
 import { authSlice } from './store.ts'
 
+// Сеансный teardown-шов (backlog NEXT.md п.2/п.10, 2026-11-09): при выходе
+// нужно гасить WS-сокеты чатов и stories, но фичи не импортируют друг друга
+// напрямую (guard: только через порты/композицию). Узор chatSearchOpener:
+// фича выставляет регистрацию, композиционный корень (main.ts) injects
+// реализацию — он единственный, кому разрешено знать обе стороны.
+type SessionTeardown = () => void
+
+let sessionTeardown: SessionTeardown = () => {}
+
+export function registerSessionTeardown(fn: SessionTeardown): void {
+    sessionTeardown = fn
+}
+
 export const AUTH_NETWORK_ERROR_MESSAGE = 'Нет связи с сервером. Проверьте подключение и попробуйте позже'
 
+// HTTP-статусы форм входа/регистрации → человекочитаемый текст: detail
+// own-бэкенда — машинный код ('invalid_credentials'), показывать его
+// пользователю нельзя. Незнакомый статус остаётся с message бэкенда
+// (getHttpErrorMessage уже вытащил reason/detail)
+const AUTH_HTTP_ERROR_TEXTS: Record<number, string> = {
+    401: 'Неверный email или пароль',
+    409: 'Этот email уже зарегистрирован',
+    422: 'Проверьте поля: email — корректный адрес, пароль — минимум 12 символов',
+}
+
 // Человекочитаемое сообщение для формы: сетевые сбои (сервер не поднят,
-// CORS) — свой текст; HTTP-ошибки — message от бэкенда (getHttpErrorMessage
-// уже вытащил reason/detail); прочее — нейтральный fallback
+// CORS) — свой текст; известные HTTP-статусы — текст из карты выше;
+// прочие HTTP-ошибки — message от бэкенда; остальное — нейтральный fallback
 function authErrorMessage(error: unknown): string {
     if (error instanceof TransportError) {
         if (error.kind === 'network') {
@@ -28,7 +52,7 @@ function authErrorMessage(error: unknown): string {
         }
 
         if (error.kind === 'http') {
-            return error.message
+            return (error.status !== undefined ? AUTH_HTTP_ERROR_TEXTS[error.status] : undefined) ?? error.message
         }
     }
 
@@ -56,6 +80,7 @@ export class AuthFeatureController {
 
     async signin(data: SignInRequest): Promise<void> {
         authSlice.setAuthError(null)
+        authSlice.setAuthLoading(true)
 
         try {
             // Пробелы по краям логина/email от копипаста не попадают в запрос
@@ -65,11 +90,14 @@ export class AuthFeatureController {
         } catch (e: unknown) {
             console.error('Ошибка при входе в систему:', e)
             authSlice.setAuthError(authErrorMessage(e))
+        } finally {
+            authSlice.setAuthLoading(false)
         }
     }
 
     async signup(data: SignUpRequest): Promise<void> {
         authSlice.setAuthError(null)
+        authSlice.setAuthLoading(true)
 
         try {
             await this.port.signup(data)
@@ -78,6 +106,8 @@ export class AuthFeatureController {
         } catch (e: unknown) {
             console.error('Ошибка при регистрации:', e)
             authSlice.setAuthError(authErrorMessage(e))
+        } finally {
+            authSlice.setAuthLoading(false)
         }
     }
 
@@ -99,11 +129,35 @@ export class AuthFeatureController {
     async logout(): Promise<void> {
         try {
             await this.port.logout()
-            authSlice.setUser(null)
-            Router.go(SIGNIN)
         } catch (e: unknown) {
             console.error('Ошибка при выходе из системы:', e)
+        } finally {
+            // отказ сервера не оставляет чужие данные на экране: локальная
+            // сессия завершается в любом исходе (приватность п.2 важнее
+            // строгости серверного logout — куки перевыпустит следующий логин)
+            this.resetSession()
         }
+    }
+
+    // Локальный выход без серверного запроса (2026-11-07): /auth/logout-all
+    // сам снимает ВСЕ куки (csrf в том числе) и бампает token_version —
+    // следующий за ним POST /auth/logout едет уже с пустым csrf и падает
+    // 403 csrf_failed, оставляя юзера на странице настроек
+    localSignOut(): void {
+        this.resetSession()
+    }
+
+    // Единое завершение локальной сессии (backlog п.2/п.10, 2026-11-09):
+    // полный сброс стора + гарантированное закрытие WS-сокетов через шов.
+    // Раньше выход сбрасывал только user: selectedChat, messages, chats,
+    // chatUsers, stories и контакты переживали смену аккаунта — лента
+    // первого пользователя была видна следующему, а мёртвый чат-сокет
+    // ломал эхо и запуск бота после ре-логина. Сокеты гасим ДО reset:
+    // их обработчики ещё живы и не должны реагировать на уже пустой стор.
+    private resetSession(): void {
+        sessionTeardown()
+        store.reset()
+        Router.go(SIGNIN)
     }
 }
 

@@ -5,11 +5,12 @@
 import Block from '../../../core/Block.ts'
 import { registerComponent } from '../../../core/registerComponent.ts'
 import store, { AppState, ComponentProps, withStore } from '../../../utils/Store.ts'
+import { AI_CHAT_TITLE } from '../../../utils/constants.ts'
 import { TypingIndicator } from '../components/typing-indicator.ts'
 import { DocumentCard } from '../components/document-card.ts'
 import AiAssistantController from '../controller.ts'
 import { type AiAssistantState, aiAssistantSlice } from '../store.ts'
-import type { AiChatSummary } from '../ports.ts'
+import type { AiChatSummary, AiDocumentChunk } from '../ports.ts'
 import template from './assistant.hbs'
 
 // Стили фичи (../styles/ai-assistant.scss) подключаются импортом в
@@ -94,6 +95,20 @@ class AssistantPageBase extends Block {
                     }
                 }
             },
+            // Кнопка пустого состояния (2026-10-27-ai-chat-creation): сырой
+            // button в assistant.hbs, делегированный клик со страницы —
+            // hbs-дети пересоздаются перерисовками стора. Гвардия по
+            // data-testid: submit-кнопки форм этот путь не задевают
+            click: (event: Event) => {
+                const target = event.target as HTMLElement | null
+
+                if (target?.closest('[data-testid="ai-create-chat"]') != null) {
+                    // auto_titled: true (2026-11-06-llm-chat-autotitle): чат
+                    // ассистента рождается с авто-названием — LLM назовёт его
+                    // по контексту, потом флаг гасится (ручной rename дальше)
+                    void AiAssistantController.createAiChat({ title: AI_CHAT_TITLE, is_ai: true, auto_titled: true })
+                }
+            },
         } as unknown as Record<string, () => void>
 
         super({
@@ -109,6 +124,29 @@ class AssistantPageBase extends Block {
     render() {
         return this.compile(template, this.props)
     }
+}
+
+// Один файл в топ-к может попасть несколькими чанками — карточка нужна
+// одна на файл. Список отсортирован по score, поэтому первое вхождение
+// файла — его лучший чанк (титул и сниппет берутся из него).
+function toDocumentCards(documents: AiDocumentChunk[]): { file_id: number, title: string, snippet: string }[] {
+    const seen = new Set<number>()
+    const cards: { file_id: number, title: string, snippet: string }[] = []
+
+    for (const chunk of documents) {
+        if (seen.has(chunk.file_id)) {
+            continue
+        }
+
+        seen.add(chunk.file_id)
+        cards.push({
+            file_id: chunk.file_id,
+            title: chunk.file_name !== '' ? chunk.file_name : `Документ #${chunk.document_id}`,
+            snippet: chunk.content,
+        })
+    }
+
+    return cards
 }
 
 const mapAssistantState = (state: AppState) => {
@@ -128,11 +166,7 @@ const mapAssistantState = (state: AppState) => {
         answer: assistant.answer,
         attachedFileId: assistant.attachedFileId,
         hasAttachment: assistant.attachedFileId !== null,
-        documentCards: assistant.documents.map(chunk => ({
-            file_id: chunk.file_id,
-            title: `Документ #${chunk.document_id}, фрагмент ${chunk.ordinal}`,
-            snippet: chunk.content,
-        })),
+        documentCards: toDocumentCards(assistant.documents),
         error: assistant.error,
     }
 }

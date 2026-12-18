@@ -83,6 +83,60 @@ Notes on what these checks mean:
   needed, and recreate the api service. Without this step the bot fails
   explicitly with a provider connectivity error — record it as `UNAVAILABLE`
   rather than reconfiguring ad hoc.
+
+### Operator inference host (LAN Mac mini, llama.cpp)
+
+The operator's inference host is a Mac mini on the LAN (`192.168.1.121`)
+running three llama.cpp servers, all OpenAI-compatible (`/v1/models`,
+`/v1/chat/completions`). The operator has PHYSICAL access to the host, so
+restarting servers with different flags is possible on-site (no remote
+access is configured). Layout as probed live on 2026-10-27 — ports 8080 and
+8081 are easy to confuse, verify with `/v1/models` before wiring anything:
+
+| Port | Model (gguf id) | Role |
+| --- | --- | --- |
+| `8082` | `Qwen3.5-9B-Q4_K_M` | the chat model — point `CHATTY_BOT_PROVIDER_URL` here; a thinking model (long `reasoning_content`), with streaming on a per-chunk `CHATTY_BOT_TIMEOUT_SECONDS` of ~60 suffices (300 only for `CHATTY_BOT_STREAMING=false`) |
+| `8083` | `bge-m3-q8_0` | dedicated RAG embeddings (dim 1024, `--embeddings --pooling cls`, since 2026-10-27) — point `CHATTY_RAG_EMBEDDING_URL` here |
+| `8080` | `Qwen3-VL-4B-Instruct-Q4_K_M` | multimodal (VL); NOT a chat-model substitute for the bot |
+| `8081` | `Hy-MT2-1.8B-Q4_K_M` | weak translation model; not for the bot |
+
+Embeddings: RAG runs on the dedicated `bge-m3` instance `:8083` (`--embeddings --pooling cls`,
+dim 1024) since 2026-10-27; the chat instance `:8082` also serves `/v1/embeddings`
+(`--pooling mean`, dim 4096) as a stopgap, but vectors from different models/poolings are
+incompatible — never mix them in one corpus (a model change requires a full re-ingest).
+
+Known llama.cpp quirks found during the 2026-10-27 acceptance: the Qwen3.5 chat template
+answers 500 to two consecutive `system` messages (the bot prompt merges context into a
+single system block, `app/bot/prompts.py`); with a single busy slot the server may answer
+503 immediately.
+
+Streaming, the thinking knob and the timeout (2026-11-04):
+
+- `CHATTY_BOT_STREAMING` (default `true`) streams the answer over the chat
+  websocket as throttled `bot_delta` events (~250ms coalescing;
+  `{'type': 'bot_delta', 'content': {'message_id': <question id>, 'delta':
+  <text>}}`). Deltas are progress-only — the final answer message, its
+  broadcast and the idempotent redelivery stay unchanged. `false` is the
+  operator kill-switch back to the whole-answer request (e.g. against a
+  misbehaving llama-server stream).
+- `CHATTY_BOT_ENABLE_THINKING` (default `true`) preserves current behavior;
+  `false` sends `chat_template_kwargs: {"enable_thinking": false}` with every
+  OpenAI-protocol chat request — on the thinking `Qwen3.5-9B` (`:8082`) this
+  removes the long `reasoning_content` phase and the first token arrives fast
+  (the reasoning deltas are ignored by the stream either way). The knob has no
+  effect in native `ollama` protocol mode.
+- With streaming on, `CHATTY_BOT_TIMEOUT_SECONDS` becomes a PER-CHUNK read
+  timeout: lower the operator value from 300 to ~60 (the code default stays
+  60, do not change it). Keep a large value only for
+  `CHATTY_BOT_STREAMING=false` runs against a thinking model.
+- `CHATTY_BOT_RAG_MIN_SCORE` (default `0.5`, cosine floor for `bge-m3`
+  chunks): chunks below the score go neither into the prompt nor into the
+  attachment — an off-topic question answers honestly without dragging the
+  nearest file along.
+
+Historical note: before 2026-10-27 the chat model lived on `:8080` —
+operator env files older than that date point `CHATTY_BOT_PROVIDER_URL` at
+`:8080`, which now serves the VL model; move the bot to `:8082`.
 - Embeddings 501 policy: an OpenAI-compatible server without an embeddings
   endpoint typically answers `/v1/embeddings` with HTTP 501. The embedding
   seam turns that into an explicit failure (`embedding_provider_failed`
@@ -90,7 +144,7 @@ Notes on what these checks mean:
   honestly `UNAVAILABLE`; they are never silently skipped or faked.
 - Frontend: `npm ci`, then `npx vite --mode own` for the dev server, or
   `npm run build && npm start` for the production bundle served from `dist/`
-  on port 3000. `npm run verify` must pass before any deploy artifact is
+  on port 3001. `npm run verify` must pass before any deploy artifact is
   recorded.
 
 First auth smoke (through the frontend origin from `CHATTY_ALLOWED_ORIGINS`):
@@ -98,7 +152,10 @@ register or log in via `/api/v1/auth`, retain the HttpOnly access/refresh
 cookies, send the `chatty_csrf` value in `X-CSRF-Token` for refresh/logout,
 and confirm that logout removes access to `/api/v1/auth/me`. The live AI
 scenario then walks: create an `is_ai` chat, upload a document, ask the
-assistant and download the attached file.
+assistant and download the attached file. For bulk document loading the
+helper script `backend/scripts/upload_documents.sh` does the whole walk
+(admin login, find-or-create the AI chat, host-side `.doc`/`.rtf` →
+`.docx` conversion via `soffice`, upload + ingest with a per-file report).
 
 If Docker, PostgreSQL, RustFS, the AI inference server or the target
 internal network is unavailable, record that dependency as `UNAVAILABLE`;

@@ -1,11 +1,11 @@
-// Own-адаптер chats (chats-social): searchUsers/deleteChat/setReaction
-// реализованы на контракте бэкенда — проверяем реальные запросы через
-// подмену XMLHttpRequest (адрес/метод/тело/CSRF), а не только наличие
-// методов. Остальные операции по-прежнему явно отвергаются.
+// Own-адаптер chats (chats-social; 2026-11-01-chat-leave — removeUsers и
+// leaveChat): операции реализованы на контракте бэкенда — проверяем реальные
+// запросы через подмену XMLHttpRequest (адрес/метод/тело/CSRF), а не только
+// наличие методов. Отвергается лишь загрузка аватара без chatId/файла.
 
 import { expect } from 'chai'
 import { JSDOM } from 'jsdom'
-import { avatarPoolUrl } from '../../../utils/avatarPool.ts'
+import { avatarPoolUrl, BOT_AVATAR_URL } from '../../../utils/avatarPool.ts'
 import { ownChatsPort, toChatInfo } from './own.ts'
 import { chatsPort } from './index.ts'
 
@@ -65,10 +65,6 @@ class FakeXHR {
     }
 }
 
-const unsupportedMethods = [
-    'removeUsers',
-] as const
-
 async function captureError(action: () => unknown): Promise<unknown> {
     try {
         await action()
@@ -90,9 +86,11 @@ describe('chats api adapter', () => {
             'getToken',
             'addUsers',
             'removeUsers',
+            'leaveChat',
             'getChatUsers',
             'changeChatAvatar',
             'searchUsers',
+            'searchChats',
             'setReaction',
         ] as const) {
             expect(chatsPort, `own ${method}`).to.have.property(method)
@@ -110,9 +108,44 @@ describe('chats api adapter', () => {
         expect(chat.unread_count).to.eq(0)
     })
 
+    // 2026-11-05-messenger-ux-pack: created_at проезжает в ChatInfo —
+    // fallback сортировки «новый чат сверху»
+    it('maps created_at through toChatInfo', () => {
+        expect(toChatInfo(ownChat, 7).created_at).to.eq(ownChat.created_at)
+        expect(toChatInfo({ ...ownChat, created_at: '2026-11-05T09:00:00Z' }, 7).created_at)
+            .to.eq('2026-11-05T09:00:00Z')
+    })
+
     it('should carry is_ai through toChatInfo both ways', () => {
         expect(toChatInfo(ownChat, 7).is_ai).to.be.false
         expect(toChatInfo({ ...ownChat, is_ai: true }, 7).is_ai).to.be.true
+    })
+
+    // 2026-10-26-chat-search: last_message из GET /chats маппится в
+    // ChatInfo.last_message; единая точка плейсхолдера «Вложение» для
+    // файловых вложений (content null) живёт здесь
+    it('maps the list last_message through toChatInfo', () => {
+        const normal = toChatInfo(
+            { ...ownChat, last_message: { content: 'привет', time: '2026-10-26T10:00:00Z' } },
+            7
+        )
+
+        expect(normal.last_message).to.deep.eq({ content: 'привет', time: '2026-10-26T10:00:00Z' })
+
+        // файловое вложение без текста: content null -> «Вложение»
+        const fileOnly = toChatInfo(
+            { ...ownChat, last_message: { content: null, time: '2026-10-26T10:00:00Z' } },
+            7
+        )
+
+        expect(fileOnly.last_message).to.deep.eq({ content: 'Вложение', time: '2026-10-26T10:00:00Z' })
+    })
+
+    it('maps absent and null last_message to undefined', () => {
+        // нет поля (старый ответ/POST /chats/GET /chats/{id}) и явный null
+        // (чат без сообщений) — чат без последнего сообщения
+        expect(toChatInfo(ownChat, 7).last_message).to.eq(undefined)
+        expect(toChatInfo({ ...ownChat, last_message: null }, 7).last_message).to.eq(undefined)
     })
 
     it('maps the chat avatar_url file path onto ChatInfo', () => {
@@ -163,21 +196,36 @@ describe('chats api adapter', () => {
         expect(toChatInfo(ownChat, 7).avatar).to.eq('')
     })
 
+    // 2026-11-09: бот-собеседник (AI-чат) без загрузок — робот-ассет,
+    // не человеческое лицо пула (карточка списка и шапка мессенджера)
+    it('falls back to the bot avatar for the is_bot companion', () => {
+        const chat = toChatInfo(
+            { ...ownChat, members: [member(7), { ...member(42), is_bot: true }] },
+            7
+        )
+
+        expect(chat.avatar).to.eq(BOT_AVATAR_URL)
+    })
+
     it('should return an empty token sentinel for the cookie-auth WS flow', async () => {
         const token = await ownChatsPort.getToken(3)
 
         expect(token.token).to.eq('')
     })
 
-    it('should reject unsupported own-mode operations explicitly', async () => {
-        for (const method of unsupportedMethods) {
-            const error = await captureError(
-                () => (ownChatsPort[method] as unknown as () => unknown)()
-            )
+    // 2026-11-01-chat-leave: владелец и архивное членство из GET /chats.
+    // left_at относителен к запросившему: строка — архив, отсутствию/null
+    // (активный участник, ответы POST /chats и GET /chats/{id}) — undefined
+    it('maps owner_id and a non-null left_at through toChatInfo', () => {
+        const chat = toChatInfo({ ...ownChat, left_at: '2026-11-01T10:00:00Z' }, 7)
 
-            expect(error, `own ${method}`).to.be.instanceOf(Error)
-            expect((error as Error).message, `own ${method}`).to.match(/недоступна в own-режиме/)
-        }
+        expect(chat.owner_id).to.eq(7)
+        expect(chat.leftAt).to.eq('2026-11-01T10:00:00Z')
+    })
+
+    it('maps absent and null left_at to undefined (active member)', () => {
+        expect(toChatInfo(ownChat, 7).leftAt).to.eq(undefined)
+        expect(toChatInfo({ ...ownChat, left_at: null }, 7).leftAt).to.eq(undefined)
     })
 })
 
@@ -203,6 +251,99 @@ describe('chats api social operations (fake XHR)', () => {
         dom.window.document.cookie = 'chatty_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT'
     })
 
+    // 2026-11-09: участник-бот без загрузок получает робот-ассет, не лицо
+    // пула — контейнер участников и плашки автора читают этот состав
+    it('maps an is_bot member onto the bot avatar in getChatUsers', async () => {
+        FakeXHR.responses.push({
+            status: 200,
+            response: [
+                { id: 7, login: 'me@example.com', display_name: 'me', avatar_url: null },
+                { id: 42, login: 'bot@example.com', display_name: 'bot', avatar_url: null, is_bot: true },
+            ],
+        })
+
+        const users = await ownChatsPort.getChatUsers(3)
+
+        expect(users.find(user => user.id === 42)?.avatar).to.eq(BOT_AVATAR_URL)
+        expect(users.find(user => user.id === 7)?.avatar).to.eq(avatarPoolUrl(7))
+    })
+
+    // 2026-10-27-ai-chat-creation: payload POST /chats пиннуется формой
+    // запроса — is_ai уезжает только выставленным, title-only вызов слал бы
+    // прежнее тело без поля (бэкенд дефолтит false)
+    it('creates a chat over POST /chats carrying is_ai when it is set', async () => {
+        FakeXHR.responses.push({ status: 201, response: { id: 5 } })
+
+        const result = await ownChatsPort.createChat({ title: 'мой ИИ-чат', is_ai: true })
+
+        const call = FakeXHR.calls[0]
+
+        expect(call.method).to.eq('POST')
+        expect(call.url).to.contain('/chats')
+        expect(call.body).to.eq(JSON.stringify({ title: 'мой ИИ-чат', is_ai: true }))
+        expect(call.headers['X-CSRF-Token']).to.eq('token-1')
+        // 2026-11-06: контракт вырос с void до {chatId} — one-click-флоу
+        // селектит свежую карточку по id из ChatResponse
+        expect(result).to.deep.eq({ chatId: 5 })
+    })
+
+    it('omits is_ai from POST /chats for a title-only create', async () => {
+        FakeXHR.responses.push({ status: 201, response: { id: 5 } })
+
+        await ownChatsPort.createChat({ title: 'мой чат' })
+
+        const call = FakeXHR.calls[0]
+
+        expect(call.method).to.eq('POST')
+        expect(call.body).to.eq(JSON.stringify({ title: 'мой чат' }))
+        expect(call.headers['X-CSRF-Token']).to.eq('token-1')
+    })
+
+    // 2026-11-06-chat-create-flow: авто-название уезжает только выставленным
+    // (прецедент is_ai), title-only вызовы не меняют форму payload
+    it('carries auto_titled on POST /chats only when set', async () => {
+        FakeXHR.responses.push({ status: 201, response: { id: 7 } })
+
+        await ownChatsPort.createChat({ title: 'Чат с', auto_titled: true })
+
+        expect(FakeXHR.calls[0].body).to.eq(JSON.stringify({ title: 'Чат с', auto_titled: true }))
+
+        FakeXHR.calls = []
+        FakeXHR.responses.push({ status: 201, response: { id: 8 } })
+
+        await ownChatsPort.createChat({ title: 'Чат с' })
+
+        expect(FakeXHR.calls[0].body).to.eq(JSON.stringify({ title: 'Чат с' }))
+    })
+
+    // «+AI» (2026-11-06): PUT /chats/{id} {is_ai: true} с csrf-заголовком
+    it('enables the bot over PUT /chats/{id} with is_ai true and csrf', async () => {
+        FakeXHR.responses.push({ status: 200, response: { id: 7, is_ai: true } })
+
+        await ownChatsPort.enableAi(7)
+
+        const call = FakeXHR.calls[0]
+
+        expect(call.method).to.eq('PUT')
+        expect(call.url).to.contain('/chats/7')
+        expect(call.body).to.eq(JSON.stringify({ is_ai: true }))
+        expect(call.headers['X-CSRF-Token']).to.eq('token-1')
+    })
+
+    // обратный «+AI» (2026-11-07): тот же PUT с is_ai false
+    it('disables the bot over PUT /chats/{id} with is_ai false and csrf', async () => {
+        FakeXHR.responses.push({ status: 200, response: { id: 7, is_ai: false } })
+
+        await ownChatsPort.disableAi(7)
+
+        const call = FakeXHR.calls[0]
+
+        expect(call.method).to.eq('PUT')
+        expect(call.url).to.contain('/chats/7')
+        expect(call.body).to.eq(JSON.stringify({ is_ai: false }))
+        expect(call.headers['X-CSRF-Token']).to.eq('token-1')
+    })
+
     it('searches users by the login prefix over GET /users', async () => {
         FakeXHR.responses.push({
             status: 200,
@@ -220,6 +361,45 @@ describe('chats api social operations (fake XHR)', () => {
         expect(call.url).to.contain('login=bob')
     })
 
+    it('searches chats over GET /chats/search with the q param', async () => {
+        // включаем ветку R-F2: matched_in 'message' с null-сниппетом обязан
+        // доехать до UI как есть (без подсветки), title-only — без окна и времени
+        FakeXHR.responses.push({
+            status: 200,
+            response: {
+                query: 'bo',
+                results: [
+                    {
+                        chat_id: 3,
+                        matched_in: 'both',
+                        snippet: { before: 'a', match: 'bo', after: 'c' },
+                        last_match_at: '2026-10-26T10:00:00Z',
+                    },
+                    { chat_id: 5, matched_in: 'message', snippet: null, last_match_at: null },
+                    { chat_id: 7, matched_in: 'title', snippet: null, last_match_at: null },
+                ],
+            },
+        })
+
+        const results = await ownChatsPort.searchChats('bo')
+
+        const call = FakeXHR.calls[0]
+
+        expect(call.method).to.eq('GET')
+        expect(call.url).to.contain('/chats/search')
+        expect(call.url).to.contain('q=bo')
+        expect(results).to.deep.eq([
+            {
+                chat_id: 3,
+                matched_in: 'both',
+                snippet: { before: 'a', match: 'bo', after: 'c' },
+                last_match_at: '2026-10-26T10:00:00Z',
+            },
+            { chat_id: 5, matched_in: 'message', snippet: null, last_match_at: null },
+            { chat_id: 7, matched_in: 'title', snippet: null, last_match_at: null },
+        ])
+    })
+
     it('deletes a chat over DELETE /chats/{id} with the csrf header', async () => {
         FakeXHR.responses.push({ status: 204, response: null })
 
@@ -229,6 +409,99 @@ describe('chats api social operations (fake XHR)', () => {
 
         expect(call.method).to.eq('DELETE')
         expect(call.url).to.contain('/chats/7')
+        expect(call.headers['X-CSRF-Token']).to.eq('token-1')
+    })
+
+    // 2026-11-05-messenger-ux-pack: rename — PUT (не PATCH: у транспорта нет
+    // patch-метода, прецедент PUT /auth/profile), csrf на мутации
+    it('renames a chat over PUT /chats/{id} with the title body and csrf header', async () => {
+        FakeXHR.responses.push({ status: 200, response: { id: 7, title: 'Новое имя' } })
+
+        await ownChatsPort.renameChat(7, 'Новое имя')
+
+        const call = FakeXHR.calls[0]
+
+        expect(call.method).to.eq('PUT')
+        expect(call.url).to.contain('/chats/7')
+        expect(call.body).to.eq(JSON.stringify({ title: 'Новое имя' }))
+        expect(call.headers['X-CSRF-Token']).to.eq('token-1')
+    })
+
+    it('marks everything read over POST /chats/read-all with csrf and maps {updated}', async () => {
+        FakeXHR.responses.push({ status: 200, response: { updated: 3 } })
+
+        const result = await ownChatsPort.readAll()
+
+        const call = FakeXHR.calls[0]
+
+        expect(result).to.deep.eq({ updated: 3 })
+        expect(call.method).to.eq('POST')
+        expect(call.url).to.contain('/chats/read-all')
+        expect(call.headers['X-CSRF-Token']).to.eq('token-1')
+    })
+
+    // '@'-режим: member-совпадения доезжают до UI как есть (сниппет — имя
+    // совпавшего участника, времени совпадения нет)
+    it('searches member matches over GET /chats/search?q=@… passing the raw query', async () => {
+        FakeXHR.responses.push({
+            status: 200,
+            response: {
+                query: '@bob@exam',
+                results: [
+                    {
+                        chat_id: 3,
+                        matched_in: 'member',
+                        snippet: { before: '', match: 'bob@example.com', after: '' },
+                        last_match_at: null,
+                    },
+                ],
+            },
+        })
+
+        const results = await ownChatsPort.searchChats('@bob@exam')
+
+        const call = FakeXHR.calls[0]
+
+        expect(call.url).to.contain('q=%40bob%40exam')
+        expect(results).to.deep.eq([
+            {
+                chat_id: 3,
+                matched_in: 'member',
+                snippet: { before: '', match: 'bob@example.com', after: '' },
+                last_match_at: null,
+            },
+        ])
+    })
+
+    // 2026-11-01-chat-leave: кик — по одному DELETE на каждого участника
+    // (прецедент addUsers), owner-only на бэкенде
+    it('kicks members over one DELETE /chats/{cid}/members/{uid} per user with csrf', async () => {
+        FakeXHR.responses.push({ status: 204, response: null })
+        FakeXHR.responses.push({ status: 204, response: null })
+
+        await ownChatsPort.removeUsers({ users: [101, 102], chatId: 7 })
+
+        expect(FakeXHR.calls).to.have.lengthOf(2)
+
+        const [first, second] = FakeXHR.calls
+
+        expect(first.method).to.eq('DELETE')
+        expect(first.url).to.contain('/chats/7/members/101')
+        expect(first.headers['X-CSRF-Token']).to.eq('token-1')
+        expect(second.method).to.eq('DELETE')
+        expect(second.url).to.contain('/chats/7/members/102')
+        expect(second.headers['X-CSRF-Token']).to.eq('token-1')
+    })
+
+    it('leaves a chat over POST /chats/{id}/leave with the csrf header', async () => {
+        FakeXHR.responses.push({ status: 204, response: null })
+
+        await ownChatsPort.leaveChat(7)
+
+        const call = FakeXHR.calls[0]
+
+        expect(call.method).to.eq('POST')
+        expect(call.url).to.contain('/chats/7/leave')
         expect(call.headers['X-CSRF-Token']).to.eq('token-1')
     })
 
@@ -302,5 +575,24 @@ describe('chats api social operations (fake XHR)', () => {
         expect(call.url).to.contain('/chats/3/messages/11/reactions')
         expect(call.body).to.eq(JSON.stringify({ emoji: '👍' }))
         expect(call.headers['X-CSRF-Token']).to.eq('token-1')
+    })
+
+    // 2026-11-08-mobile-messenger-ux: серверный is_bot доезжает в ChatUser —
+    // по нему сообщения бота получают чип «✦ AI»; отсутствию — false
+    it('maps the server is_bot flag in getChatUsers', async () => {
+        FakeXHR.responses.push({
+            status: 200,
+            response: [
+                { id: 7, login: 'ada@example.com', display_name: 'ada', is_bot: false },
+                { id: 9, login: 'bot@chatty.local', display_name: 'AI', is_bot: true },
+                { id: 8, login: 'bob@example.com', display_name: 'bob' },
+            ],
+        })
+
+        const members = await ownChatsPort.getChatUsers(3)
+
+        expect(members[0]?.is_bot).to.eq(false)
+        expect(members[1]?.is_bot).to.eq(true)
+        expect(members[2]?.is_bot).to.eq(false)
     })
 })

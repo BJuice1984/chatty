@@ -1,5 +1,6 @@
 // Порты фичи chats (stage 4; stage 7 добавил поиск пользователей; stage
-// chats-social добавил реакции): контракт за границей фичи.
+// chats-social добавил реакции; 2026-11-01-chat-leave добавил поддержку
+// removeUsers и leaveChat): контракт за границей фичи.
 // Реализация — собственный адаптер в ./api/{own,index}.ts; порт остаётся
 // самодостаточным (без импортов). Раньше поиск жил в прямом вызове legacy UserApi
 // из контроллера — с cutover он часть контракта.
@@ -7,9 +8,11 @@
 import type {
     AddChatUsersData,
     ChatInfo,
+    ChatSearchMatch,
     ChatUser,
     CreateChatData,
     DeleteChatData,
+    Message,
     ReactionSummary,
     RemoveChatUsersData,
     SearchUserData,
@@ -33,30 +36,80 @@ export interface ReactionToggleResult {
     reactions: ReactionSummary[]
 }
 
+// Результат создания чата (2026-11-06-chat-create-flow): только идентификатор
+// — createAndSelect открывает свежую карточку без рефетча списка наугад
+export interface CreateChatResult {
+    chatId: number
+}
+
 export interface ChatsPort {
     // meId — идентичность вьюера для правила «единственный собеседник» в
     // аватарах списка: адаптер стор не читает, контроллер передаёт параметром
     // eslint-disable-next-line no-unused-vars
     fetchChats(meId?: number): Promise<ChatInfo[]>
+    // createChat (2026-11-06-chat-create-flow): контракт вырос с void до
+    // {chatId} — one-click-флоу селектит свежую карточку сразу; is_ai и
+    // auto_titled из CreateChatData уезжают адаптером только выставленными —
+    // title-only вызовы не меняют форму payload
     // eslint-disable-next-line no-unused-vars
-    createChat(data: CreateChatData): Promise<void>
+    createChat(data: CreateChatData): Promise<CreateChatResult>
     // eslint-disable-next-line no-unused-vars
     deleteChat(data: DeleteChatData): Promise<void>
+    // Переименование чата (2026-11-05-messenger-ux-pack): любой активный
+    // участник; PUT /chats/{id} — бэкенд пишет системное сообщение
+    // (kind='chat_renamed') и рассылает chat_renamed активным участникам.
+    // 2026-11-06: ручной rename гасит серверный auto_titled (адаптер ответ
+    // discard-ит — гашение ездит оптимистичным патчем контроллера)
+    // eslint-disable-next-line no-unused-vars
+    renameChat(chatId: number, title: string): Promise<void>
+    // «+AI» в шапке чата (2026-11-06-chat-create-flow): включает бота в
+    // текущем чате (PUT /chats/{id} {is_ai: true}); WS chat_ai_toggled
+    // разъезжается остальным участникам
+    // eslint-disable-next-line no-unused-vars
+    enableAi(chatId: number): Promise<void>
+    // Обратный «+AI» (2026-11-07): активная кнопка выключает бота тем же
+    // PUT ({is_ai: false}); бот остаётся в участниках, ран больше не
+    // стартует; WS chat_ai_toggled разъезжается остальным участникам
+    // eslint-disable-next-line no-unused-vars
+    disableAi(chatId: number): Promise<void>
+    // «Пометить всё прочитанными» (2026-11-05-messenger-ux-pack): bulk-upsert
+    // маркеров чтения по всем чатам вьюера (активным и архивным)
+    readAll(): Promise<{ updated: number }>
     // eslint-disable-next-line no-unused-vars
     getToken(chatId: number): Promise<TokenResponse>
     // eslint-disable-next-line no-unused-vars
     addUsers(data: AddChatUsersData): Promise<void>
     // eslint-disable-next-line no-unused-vars
     removeUsers(data: RemoveChatUsersData): Promise<void>
+    // Собственный выход из чата (2026-11-01-chat-leave): архивирует
+    // членство (left_at), повторный выход идемпотентен; любой участник
+    // eslint-disable-next-line no-unused-vars
+    leaveChat(chatId: number): Promise<void>
+    // Возврат в свой архивированный чат (2026-11-01-settings): реактивирует
+    // собственное членство (left_at -> NULL); активное членство —
+    // идемпотентный 204
+    // eslint-disable-next-line no-unused-vars
+    rejoinChat(chatId: number): Promise<void>
     // eslint-disable-next-line no-unused-vars
     getChatUsers(chatId: number): Promise<ChatUser[]>
-    // Запуск ассистента по сообщению в is_ai-чате (для отображения ошибки)
+    // Запуск ассистента по сообщению в is_ai-чате (для отображения ошибки);
+    // response_message_id — REST-fallback доставки ответа при умершем WS
     // eslint-disable-next-line no-unused-vars
-    runBot?(chatId: number, messageId: number): Promise<{ id: number; status: string; error_kind: string | null }>
+    runBot?(chatId: number, messageId: number): Promise<{ id: number; status: string; error_kind: string | null, response_message_id?: number | null }>
+    // Последние сообщения чата (REST GET /chats/{id}/messages, desc):
+    // REST-fallback доставки ответа бота, когда WS-сокет умер при
+    // нестабильной сети и broadcast не дошёл
+    // eslint-disable-next-line no-unused-vars
+    fetchMessages?(chatId: number, limit?: number): Promise<Message[]>
     // eslint-disable-next-line no-unused-vars
     changeChatAvatar(data: FormData): Promise<{ avatar: string }>
     // eslint-disable-next-line no-unused-vars
     searchUsers(data: SearchUserData): Promise<ChatsUserSearchResult[]>
+    // Живой поиск по чатам (2026-10-26-chat-search): case-insensitive
+    // подстрока по title и содержимому сообщений чатов пользователя;
+    // порядок и cap (50) — серверные, клиент рендерит как приехало
+    // eslint-disable-next-line no-unused-vars
+    searchChats(query: string): Promise<ChatSearchMatch[]>
     // toggle-реакция: POST /chats/{cid}/messages/{mid}/reactions {emoji}
     // eslint-disable-next-line no-unused-vars
     setReaction(data: { chatId: number; messageId: number; emoji: string }): Promise<ReactionToggleResult>

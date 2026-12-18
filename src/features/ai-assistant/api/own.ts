@@ -26,6 +26,7 @@ interface OwnChatResponse {
 interface OwnDocumentChunkResponse {
     document_id: number
     file_id: number
+    file_name: string
     ordinal: number
     content: string
     score: number
@@ -66,6 +67,7 @@ export function toAiDocumentChunk(response: OwnDocumentChunkResponse): AiDocumen
     return {
         document_id: response.document_id,
         file_id: response.file_id,
+        file_name: response.file_name,
         ordinal: response.ordinal,
         content: response.content,
         score: response.score,
@@ -106,6 +108,24 @@ export const ownAiAssistantPort: AiAssistantPort = {
         return chats.map(toAiChatSummary)
     },
 
+    // 2026-10-27-ai-chat-creation: тот же эндпоинт POST /chats, что и у
+    // chats-фичи, — фича остаётся за собственным портом (guard). is_ai и
+    // auto_titled уезжают только выставленными, CSRF — double-submit как у
+    // остальных мутаций (зеркало chats/api/own.ts createChat)
+    async createChat(data) {
+        const payload: { title: string, is_ai?: boolean, auto_titled?: boolean } = { title: data.title }
+
+        if (data.is_ai === true) {
+            payload.is_ai = true
+        }
+
+        if (data.auto_titled === true) {
+            payload.auto_titled = true
+        }
+
+        await http.post('', { data: payload, csrfToken: readCsrfToken() })
+    },
+
     async searchDocuments(chatId, query, topK) {
         const chunks = await (http.post(`/${chatId}/documents/search`, {
             data: { query, top_k: topK },
@@ -123,6 +143,7 @@ export const ownAiAssistantPort: AiAssistantPort = {
         const rawRun = await (http.post(`/${chatId}/bot/runs`, {
             data: { message_id: message.id },
             csrfToken: readCsrfToken(),
+            timeout: 300_000,
         }) as unknown as Promise<OwnBotRunResponse>)
 
         const run = ensureSuccessfulRun(toAiBotRun(rawRun))

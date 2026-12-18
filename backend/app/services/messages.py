@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from fastapi import HTTPException, status
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.message import Message
 from app.models.reaction import Reaction
+from app.models.user import User
 from app.repositories.chats import ChatRepository
+from app.repositories.documents import DocumentRepository
 from app.repositories.files import FileRepository
 from app.repositories.messages import MessageRepository
 from app.services.chats import ChatService
@@ -29,6 +32,17 @@ class MessageService:
         self.files = FileRepository(session)
         self.messages = MessageRepository(session)
         self.reactions = ReactionRepository(session)
+        self.documents = DocumentRepository(session)
+
+    def _is_library_file(self, file_id: int) -> bool:
+        """Библиотечный документ (общая база RAG, решение оператора
+        2026-11-06 «поиск без chat-скоупа»): файл с строкой documents.
+        Только такие файлы могут ехать attachment'ом в ЧУЖОЙ чат — бот
+        находит документ библиотеки из любого AI-чата, и ответ обязан
+        доехать (live-инцидент 2026-11-06: три рана подряд
+        attachment_not_authorized на найденном заявлении). Юзерский файл
+        без инжеста остаётся строго chat-скоупным."""
+        return self.documents.get_by_file_id(file_id) is not None
 
     def create(self, chat_id: int, user_id: int, payload: MessageCreate) -> Message:
         self._require_member(chat_id, user_id)
@@ -42,7 +56,9 @@ class MessageService:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='reply_target_invalid')
         if payload.file_id is not None:
             file = self.files.get_by_id(payload.file_id)
-            if file is None or file.chat_id != chat_id or file.status != 'ready':
+            if file is None or file.status != 'ready' or (
+                file.chat_id != chat_id and not self._is_library_file(payload.file_id)
+            ):
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='file_not_ready_for_message')
         message = Message(
             chat_id=chat_id,
@@ -83,10 +99,18 @@ class MessageService:
         rows = self.messages.list_before(chat_id, before=before, limit=bounded_limit)
 
         # выдача истории читает чат: маркер двигаем к старшей странице выдачи
-        # (страница desc: первый элемент — новейший из выданных)
+        # (страница desc: первый элемент — новейший из выданных) — но только
+        # когда зритель не выключил отчёты о прочтении: chat_last_reads
+        # кормит исключительно СОБСТВЕННЫЙ значок непрочитанных зрителя
+        # (peer-поверхностей нет), поэтому флаг просто держит значок
+        # непрочитанным после чтения
         if rows:
             newest_read = max(row.id for row in rows[:bounded_limit])
-            ChatService(self.session).mark_read(chat_id, user_id, newest_read)
+            send_read_receipts = self.session.scalar(
+                select(User.send_read_receipts).where(User.id == user_id)
+            )
+            if send_read_receipts is None or send_read_receipts:
+                ChatService(self.session).mark_read(chat_id, user_id, newest_read)
 
         has_more = len(rows) > bounded_limit
         page = rows[:bounded_limit]
@@ -141,12 +165,18 @@ class MessageService:
         return summaries
 
     def present(self, messages: Sequence[Message], viewer_id: int) -> list[MessageResponse]:
-        """Собирает ответы контракта: reply-блок со сниппетом и сводки реакций."""
+        """Собирает ответы контракта: reply-блок со сниппетом, сводки реакций
+        и имя файла вложения (одним батч-запросом на страницу — file_name
+        нужен UI для пункта вложения, без него показывается «Файл»)."""
 
         summaries = self.reaction_summaries([message.id for message in messages], viewer_id)
         parents = self.messages.get_many(
             {message.reply_to_id for message in messages if message.reply_to_id is not None},
         )
+        file_rows = self.files.get_by_ids(
+            [message.file_id for message in messages if message.file_id is not None],
+        )
+        file_names = {file.id: file.original_name for file in file_rows}
         presented: list[MessageResponse] = []
         for message in messages:
             reply_to = None
@@ -159,7 +189,11 @@ class MessageService:
                 )
             presented.append(
                 MessageResponse.model_validate(message).model_copy(
-                    update={'reply_to': reply_to, 'reactions': summaries.get(message.id, [])},
+                    update={
+                        'reply_to': reply_to,
+                        'reactions': summaries.get(message.id, []),
+                        'file_name': file_names.get(message.file_id) if message.file_id is not None else None,
+                    },
                 ),
             )
         return presented

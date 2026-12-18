@@ -1,14 +1,45 @@
 import Block from '../../core/Block.ts'
-import type { MessageReplyTo, ReactionSummary } from '../../utils/types.ts'
+import type { MessageAttachment, MessageAuthorBadge, MessageReplyTo, ReactionSummary } from '../../utils/types.ts'
+import { renderMarkdown } from '../../utils/markdown.ts'
 import template from './message.hbs'
 
 // Фикс-набор реакций (stage chats-social): тот же whitelist, что на бэкенде —
 // POST /reactions отвергает остальные эмодзи
 export const MESSAGE_EMOJI_SET: readonly string[] = ['👍', '❤️', '😂', '😮', '😢', '🙏']
 
+// Вид иконки вложения по расширению имени (2026-11-02-ui-ux): pdf;
+// xls/xlsx -> xlsx; doc/docx -> doc; прочее — generic-лист
+export type AttachmentIcon = 'pdf' | 'xlsx' | 'doc' | 'generic'
+
+export function attachmentIconKind(name: string): AttachmentIcon {
+    const extension = name.slice(name.lastIndexOf('.') + 1).toLowerCase()
+
+    if (extension === 'pdf') {
+        return 'pdf'
+    }
+
+    if (extension === 'xls' || extension === 'xlsx') {
+        return 'xlsx'
+    }
+
+    if (extension === 'doc' || extension === 'docx') {
+        return 'doc'
+    }
+
+    return 'generic'
+}
+
+// Пропсы иконок для шаблона: иконка + alt к пункту списка
+function toAttachmentView(attachment: MessageAttachment): MessageAttachment & { icon: AttachmentIcon } {
+    return { ...attachment, icon: attachmentIconKind(attachment.name) }
+}
+
 interface MessageProps {
     content: string
     user_id: number
+    // маркер служебного сообщения (messages.kind, 2026-11-05): 'chat_renamed'
+    // и будущие служебные строки — рендер без пузыря и аффордансов
+    kind?: string
     isMine?: boolean
     // ISO-метка сообщения. Невалидная/пустая — рендер без времени и маркера
     // дня, без throw: Intl на new Date(NaN) кидает RangeError и убил бы
@@ -24,6 +55,30 @@ interface MessageProps {
     replyTo?: MessageReplyTo | null
     // сводка реакций (mine вычислена viewer-side контроллером)
     reactions?: ReactionSummary[]
+    // Гейт автозагрузки вложений (2026-11-01-settings): зарезервирован под
+    // будущие превью (messenger продолжает передавать его из preferences);
+    // файловый список ниже от гейта не зависит — «Скачать» есть всегда
+    autoDownload?: boolean
+    // список вложений пузыря (2026-11-02-ui-ux): иконка по расширению,
+    // имя, «Скачать»; пустому/отсутствию — блока нет
+    attachments?: MessageAttachment[]
+    // плейсхолдер прогона бота: пульсирующий пузырь «Ассистент печатает…»,
+    // пока POST /bot/runs в полёте; без id — действия не рендерятся
+    isPending?: boolean
+    // оптимистичная запись своего сообщения (2026-11-07): WS-эхо ещё не
+    // приехало — маркер «отправляется»; серверный id гасит его в «✓»
+    isSending?: boolean
+    // плашка автора (2026-11-08): аватар + логин над пузырём первого
+    // сообщения серии автора в групповом чате; title несёт email
+    authorBadge?: MessageAuthorBadge
+    // ответ бота (2026-11-08): чип «✦ AI» над пузырём во всех чатах —
+    // пользователь видит, что реплика от ассистента
+    isBot?: boolean
+    // склейка серии автора (2026-11-09): продолжение серии поджимает
+    // верхний ВНЕШНИЙ угол пузыря (у своих — зеркально, правый),
+    // замыкающее серии возвращает нижний внешний радиус
+    glued?: boolean
+    gluedLast?: boolean
     // eslint-disable-next-line no-unused-vars
     onSetReaction?: (chatId: number, messageId: number, emoji: string) => void
     // eslint-disable-next-line no-unused-vars
@@ -95,6 +150,17 @@ export function formatMessageDay(time?: string): string | undefined {
 }
 
 export class Message extends Block {
+    // Закрытие пикера реакций кликом мимо (2026-11-10): пока пикер открыт,
+    // на document висит слушатель. Клик ВНУТРИ сообщения (кнопка/эмодзи)
+    // разбирается делегированным обработчиком выше, наружный — гасит пикер.
+    // То же событие открытия игнорируется сравнением с sourceEvent: setProps
+    // перерисовывает li (replaceWith), цель клика остаётся в снятом элементе
+    // и выглядит «мимо». Message — retained-инстанс (keyed-кэш) и переживает
+    // перерендеры ленты: слушатель отвязанного от DOM элемента снимает себя
+    // сам (isConnected), destroy() (смена чата, prune кэша) снимает явно
+    // eslint-disable-next-line no-unused-vars
+    private reactionsOutsideClick: ((event: Event) => void) | null = null
+
     constructor(props: MessageProps) {
         super({
             ...props,
@@ -114,6 +180,7 @@ export class Message extends Block {
                     if (canReact && emojiOption?.dataset.emoji != null) {
                         current.onSetReaction?.(current.chat_id as number, current.id as number, emojiOption.dataset.emoji)
                         this.setProps({ reactionsOpen: false })
+                        this.detachReactionsOutsideClose()
 
                         return
                     }
@@ -128,7 +195,15 @@ export class Message extends Block {
                     }
 
                     if (target?.closest('[data-testid="message-reactions-toggle"]') != null) {
-                        this.setProps({ reactionsOpen: (this.props as MessageProps).reactionsOpen !== true })
+                        const opening = (this.props as MessageProps).reactionsOpen !== true
+
+                        this.setProps({ reactionsOpen: opening })
+
+                        if (opening) {
+                            this.attachReactionsOutsideClose(event)
+                        } else {
+                            this.detachReactionsOutsideClose()
+                        }
 
                         return
                     }
@@ -144,12 +219,67 @@ export class Message extends Block {
         })
     }
 
+    private attachReactionsOutsideClose(sourceEvent: Event): void {
+        if (this.reactionsOutsideClick != null) {
+            return
+        }
+
+        const onOutside = (event: Event) => {
+            if (event === sourceEvent) {
+                return
+            }
+
+            const root = this.element
+
+            if (root == null || !root.isConnected) {
+                this.detachReactionsOutsideClose()
+
+                return
+            }
+
+            const target = event.target as Node | null
+
+            if (target != null && root.contains(target)) {
+                return
+            }
+
+            this.detachReactionsOutsideClose()
+            this.setProps({ reactionsOpen: false })
+        }
+
+        this.reactionsOutsideClick = onOutside
+        document.addEventListener('click', onOutside)
+    }
+
+    private detachReactionsOutsideClose(): void {
+        if (this.reactionsOutsideClick == null) {
+            return
+        }
+
+        document.removeEventListener('click', this.reactionsOutsideClick)
+        this.reactionsOutsideClick = null
+    }
+
+    destroy(): void {
+        this.detachReactionsOutsideClose()
+        super.destroy()
+    }
+
     render() {
-        const { time, showDate, replyTo, reactions } = this.props as MessageProps
+        const { time, showDate, replyTo, reactions, kind } = this.props as MessageProps
 
         // Цитата NaN-safe: снимок без строки-фрагмента не рендерится
         const quoteSnippet = replyTo != null && typeof replyTo.snippet === 'string'
             ? replyTo.snippet
+            : undefined
+
+        // Markdown-ветка (2026-11-10): ответ бота размечается в HTML
+        // безопасным рендерером (сырой HTML экранируется — см. utils/markdown).
+        // Гейт только isBot: сообщения людей остаются дословным текстом —
+        // их ** и # обязаны показываться как написаны
+        const currentProps = this.props as MessageProps
+        const contentHtml = currentProps.isBot === true && typeof currentProps.content === 'string'
+            ? renderMarkdown(currentProps.content)
             : undefined
 
         // Чистое форматирование вида: значения вычисляются здесь, шаблон
@@ -157,11 +287,15 @@ export class Message extends Block {
         // времени/маркера просто не собираются
         return this.compile(template, {
             ...this.props,
+            contentHtml,
+            isSystem: kind != null,
             formattedTime: formatMessageTime(time),
             dayMarker: showDate === true ? formatMessageDay(time) : undefined,
             emojiSet: MESSAGE_EMOJI_SET,
             hasReactions: (reactions?.length ?? 0) > 0,
             quoteSnippet,
+            hasMeta: (this.props as MessageProps).authorBadge != null || (this.props as MessageProps).isBot === true,
+            attachmentViews: ((this.props as MessageProps).attachments ?? []).map(toAttachmentView),
         })
     }
 }

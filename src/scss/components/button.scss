@@ -7,7 +7,7 @@
     @include text;
     @include text-format(600, 16px, 28px);
 
-    color: $mainTextColor;
+    color: var(--main-text-color);
     border: none;
     border-radius: $borderRadiusLoginButton;
     box-shadow: $boxShadowLoginButton;
@@ -15,21 +15,34 @@
     cursor: pointer;
     transition: $hoverTransition;
 
+    svg {
+        fill: currentcolor;
+        transition: fill $hoverTransition ease, filter $hoverTransition ease;
+    }
+
     &__primary {
-        background-color: $thirdColor;
+        background-color: var(--third-color);
     }
 
     &__disabled {
-        background-color: $fourthColor;
+        background-color: var(--fourth-color);
     }
 
     &__secondary {
-        @include size(40, 280px);
         @include text-format(500, 11px, 11px);
 
+        width: 280px;
         background-color: transparent;
         box-shadow: none;
-        color: $thirdTextColor;
+        color: var(--third-text-color);
+
+        &:hover {
+            color: var(--main-text-color);
+
+            svg {
+                filter: drop-shadow(0 0 8px var(--icon-accent-glow));
+            }
+        }
     }
 
     &__hidden {
@@ -40,4 +53,15 @@
         box-shadow: $hoverLoginButton;
         transition: $hoverTransition;
       }
+
+    &__danger {
+        background-color: transparent;
+        box-shadow: none;
+        color: var(--span-error-color);
+
+        &:hover {
+            background-color: var(--danger-hover-background);
+            box-shadow: none;
+        }
+    }
 }

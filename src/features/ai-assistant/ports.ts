@@ -11,6 +11,7 @@ export interface AiChatSummary {
 export interface AiDocumentChunk {
     document_id: number
     file_id: number
+    file_name: string
     ordinal: number
     content: string
     score: number
@@ -36,6 +37,13 @@ export interface AiAnswer {
 
 export interface AiAssistantPort {
     fetchChats(): Promise<AiChatSummary[]>
+    // Создание ИИ-чата (2026-10-27-ai-chat-creation): фича НЕ импортирует
+    // chats-порт (guard: cross-feature = blocker) — расширяет собственный
+    // контракт над тем же POST /chats. is_ai/auto_titled уезжают только
+    // выставленными, бэкенд дефолтит false (2026-11-06-llm-chat-autotitle:
+    // чат ассистента рождается auto_titled — его назовёт LLM по контексту)
+    // eslint-disable-next-line no-unused-vars
+    createChat?(data: { title: string, is_ai?: boolean, auto_titled?: boolean }): Promise<void>
     // eslint-disable-next-line no-unused-vars
     searchDocuments(chatId: number, query: string, topK: number): Promise<AiDocumentChunk[]>
     // eslint-disable-next-line no-unused-vars

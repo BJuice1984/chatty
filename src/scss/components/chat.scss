@@ -14,13 +14,13 @@
     //скролл вдобавок к внутренним
     grid-template-rows: 100%;
     overflow: hidden;
-    background-color: $mainColor;
+    background-color: var(--main-color);
 
     &__container-users {
-        width: 375px;
+        width: 380px;
         height: 98%;
         align-self: center;
-        border-right: $borderChat;
+        border-right: var(--border-chat);
         display: flex;
         flex-direction: column;
         align-items: center;
@@ -34,27 +34,49 @@
         display: flex;
         flex-direction: row;
         justify-content: space-between;
+        position: relative;
     }
-    
+
     &__header {
         @include reset;
         @include text;
         @include text-format(500, 20px, 20px);
 
-        color: $mainTextColor;
+        color: var(--main-text-color);
         text-align: left;
         cursor: default;
     }
 
     &__container-header-icons {
+        position: absolute;
+        top: 50%;
+        right: 5px;
+        transform: translateY(-50%);
         display: flex;
         flex-direction: row;
-        gap: 5px;
+        gap: 15px;
     }
 
     &__header-icon {
-        @include size(20px, 20x);
+        @include size(32px, 32px);
         @include hover-opacity;
+
+        &_disabled {
+            opacity: 0.3;
+            pointer-events: none;
+            cursor: default;
+        }
+    }
+
+    &__container-profile-chat-ava {
+
+        &_archived {
+            opacity: 0.55;
+
+            img {
+                filter: grayscale(1);
+            }
+        }
     }
 
     &__container-stories-list {
@@ -67,30 +89,13 @@
         box-sizing: border-box;
         gap: 16px;
         min-height: 108px;
-        border-bottom: $borderChatBottom;
+        border-bottom: var(--border-chat-bottom);
         list-style: none;
         overflow-x: auto;
 
         //много историй: ряд скроллится вбок, плитки не сжимаются;
 
-        //полоса — в фирменном стиле (как у списка сообщений)
-
-        &::-webkit-scrollbar {
-            height: 6px;
-        }
-
-        &::-webkit-scrollbar-thumb {
-            background-color: $thirdTextColor;
-            border-radius: 6px;
-        }
-
-        &::-webkit-scrollbar-track {
-            background-color: $secondColor;
-            border-radius: 8px;
-        }
-
-        scrollbar-width: thin;
-        scrollbar-color: $thirdTextColor $secondColor;
+        @include scrollbar-slim;
 
         .chat-story {
             flex-shrink: 0;
@@ -99,13 +104,13 @@
 
     &__search-bar {
       @include reset;
-      @include size(36px, 90%);
+      @include size(36px, 91%);
 
-      background-color: $secondColor;
+      background-color: var(--second-color);
       border-radius: 4px;
       border: none;
       margin-top: 24px;
-      margin-left: 8px;
+      margin-right: 12px;
       margin-bottom: 24px;
       box-sizing: border-box;
     }
@@ -113,6 +118,37 @@
     &__search-bar-form {
       @include reset;
       @include size(auto, 100%);
+
+      position: relative;
+
+      input {
+        padding-right: 30px;
+      }
+    }
+
+    &__search-bar-clear {
+      @include reset;
+
+      position: absolute;
+      top: 50%;
+      right: 6px;
+      transform: translateY(-50%);
+      display: none;
+      padding: 4px;
+      border: none;
+      background: transparent;
+      color: var(--second-text-color);
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+
+      &:hover {
+        color: var(--main-text-color);
+      }
+
+      &_visible {
+        display: block;
+      }
     }
 
     &__container-users-list {
@@ -121,9 +157,11 @@
       //правка оператора: полная ширина с внутренними отступами вместо
 
       //обрезки — hover-эффекты пунктов не должны резаться краем списка
-      margin-left: 8px;
+      margin-left: 4px;
         display: grid;
+        grid-template-columns: minmax(0, 1fr);
         row-gap: 16px;
+        align-content: start;
         list-style: none;
         width: 100%;
         box-sizing: border-box;
@@ -135,6 +173,34 @@
         min-height: 0;
         overflow: visible auto;
         padding: 10px 8px;
+
+        @include scrollbar-slim;
+    }
+
+    &__list-loading {
+        @include reset;
+
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        padding: 18px 0;
+    }
+
+    &__list-loading-dot {
+        @include size(8px, 8px);
+
+        border-radius: 50%;
+        background-color: var(--second-text-color);
+        animation: chat-list-loading-pulse 1.2s ease-in-out infinite;
+
+        &:nth-child(2) {
+            animation-delay: 0.2s;
+        }
+
+        &:nth-child(3) {
+            animation-delay: 0.4s;
+        }
     }
 
     &__container-chats {
@@ -149,10 +215,28 @@
     &__disclaimer {
         @include reset;
         @include text;
-        @include text-format(500, 12px, 12px);
-        
-        color: $secondTextColor;
+        @include text-format(400, 14px, 21px);
+
+        height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--main-text-color);
         text-align: center;
+    }
+
+    &__disclaimer-empty {
+        height: 100%;
+        justify-content: center;
+    }
+
+    &__disclaimer-icon {
+        padding: 0 5px;
+        margin-bottom: -7px;
+    }
+
+    &__disclaimer-icon[src='/images/add-user-icon.svg'] {
+        margin-bottom: -10px;
     }
 
     &__container-profile {
@@ -169,15 +253,18 @@
         @include size(50px, 50px);
 
         display: flex;
-        background-image: url("../../images/pencil.svg");
-        background-repeat: no-repeat;
-        background-size: 20px;
-        background-position: center;
 
         &_type_change-profile {
           @include size(150px, 150px);
 
-          background-size: 30px;
+          align-self: center;
+
+          &:hover {
+            background-image: radial-gradient(circle at center, var(--overlay-background) 0 34%, transparent 35%), url("../../images/pencil.svg");
+            background-repeat: no-repeat;
+            background-size: 150px, 30px;
+            background-position: center;
+          }
         }
       }
 
@@ -204,25 +291,25 @@
         height: 50px;
         object-fit: cover;
         margin: 0;
-        cursor: pointer;
         transition: 0.2s ease-in-out;
-
-        &:hover {
-          opacity: 0.2;
-          transition: 0.2s ease-in-out;
-        }
 
         &_type_change-profile {
           border-radius: 150px;
           width: 150px;
           height: 150px;
+          cursor: pointer;
+
+          &:hover {
+            opacity: 0.15;
+            transition: 0.2s ease-in-out;
+          }
         }
       }
 
       &-info {
         @include reset;
 
-        color: $mainTextColor;
+        color: var(--main-text-color);
         padding-left: 20px;
 
         &-contact {
@@ -233,17 +320,9 @@
           cursor: default;
 
           &_type_tel {
-            opacity: 0.4; 
+            opacity: 0.4;
           }
         }
-      }
-      
-      &-arrow {
-        position: absolute;
-        align-self: center;
-        right: 10px;
-
-        @include hover-opacity;
       }
     }
 
@@ -257,16 +336,20 @@
       align-self: center;
 
       &_type_last {
-        border-bottom: $borderChat;
+        border-bottom: var(--border-chat);
       }
     }
 
     &__container-profile-changing {
       @include reset;
       @include flex-center-center;
+      @include scrollbar-slim;
 
       flex-direction: column;
+      justify-content: safe center;
       margin-top: 24px;
+      min-height: 0;
+      overflow-y: auto;
     }
 
     &__container-botom-bar {
@@ -280,7 +363,7 @@
       display: flex;
       flex-direction: row;
       justify-content: space-between;
-      margin-top: 8px;
+      margin-top: auto;
       padding-bottom: 10px;
     }
 
@@ -299,6 +382,7 @@
         &__container-stories-list {
             min-height: 88px;
             gap: 10px;
+            padding-left: 10px;
         }
 
         &__search-bar {
@@ -314,13 +398,19 @@
     /* Мобильная ветка (<768): одна колонка; список и панель чата
        переключаются модификатором корня chat_pane-open (из chatPaneOpen) */
     @media (max-width: ($tablet - 1px)) {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
         grid-template-rows: 100%;
 
         &__container-users {
             width: 100%;
             height: 100%;
+            min-width: 0;
             border-right: none;
+        }
+
+        &__container-stories-list {
+            width: 100%;
+            max-width: 100%;
         }
 
         &__container-chats {
@@ -334,5 +424,42 @@
         &_pane-open &__container-chats {
             display: block;
         }
+
+        &__container-profile-changing {
+            display: none;
+        }
+
+        &_pane-open &__container-profile-changing {
+            display: flex;
+        }
+    }
+}
+
+.chat-bottom-bar {
+
+    &__item {
+        display: flex;
+        border-radius: 50%;
+        border: 1px solid transparent;
+        padding: 4px;
+        cursor: pointer;
+        transition: box-shadow $hoverTransition ease, border-color $hoverTransition ease;
+
+        &_active {
+            border-color: var(--third-color);
+            box-shadow: 0 0 10px 2px var(--bottom-bar-active-glow), inset 0 0 6px var(--bottom-bar-active-inset);
+        }
+    }
+}
+
+@keyframes chat-list-loading-pulse {
+
+    0%,
+    100% {
+        opacity: 0.35;
+    }
+
+    50% {
+        opacity: 1;
     }
 }

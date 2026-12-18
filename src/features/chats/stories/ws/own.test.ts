@@ -7,8 +7,8 @@
 import { expect } from 'chai'
 import sinon from 'sinon'
 import { ownStoriesUrl } from './own.ts'
-import { connectStoriesSocket, closeStoriesSocket } from './own.ts'
-import { setStoriesSocketListener, type StoriesSocketEvent } from './gateway.ts'
+import { connectStoriesSocket, closeStoriesSocket, reconnectStoriesSocket } from './own.ts'
+import { setChatAddedListener, setStoriesSocketListener, type StoriesSocketEvent } from './gateway.ts'
 
 type SocketListener = (event: { data?: string }) => void
 
@@ -91,6 +91,7 @@ describe('stories ws adapter', () => {
         globalThis.WebSocket = originalWebSocket
         clock.restore()
         setStoriesSocketListener(() => undefined)
+        setChatAddedListener(() => undefined)
     })
 
     it('opens one /ws/stories socket and is idempotent on repeated connects', async () => {
@@ -146,6 +147,24 @@ describe('stories ws adapter', () => {
         expect(events).to.have.lengthOf(0)
     })
 
+    // 2026-11-10 (баг «новый чат только после F5»): кадр chat_added уходит
+    // ОТДЕЛЬНОМУ слушателю chats-контроллера, stories-слушатель его не видит
+    it('routes chat_added frames to the chat-added listener', async () => {
+        const added: number[] = []
+
+        setChatAddedListener(chatId => added.push(chatId))
+
+        const connected = connectStoriesSocket()
+
+        created[0].triggerOpen()
+        await connected
+
+        created[0].triggerMessage(JSON.stringify({ type: 'chat_added', content: { chat_id: 12 } }))
+
+        expect(added).to.deep.eq([12])
+        expect(events).to.have.lengthOf(0)
+    })
+
     it('closes through closeStoriesSocket and a later connect opens a fresh socket', async () => {
         const first = connectStoriesSocket()
 
@@ -176,5 +195,40 @@ describe('stories ws adapter', () => {
         created[0].triggerMessage(JSON.stringify({ type: 'story_created', content: { id: 1 } }))
 
         expect(events).to.have.lengthOf(0)
+    })
+
+    // 2026-11-04 offline (review F-7): гвард socket !== null молчит в
+    // mid-backoff окне — обычный connectStoriesSocket не пинает застрявший
+    // сокет. Force-вариант сам роняет ссылку, глушит backoff и открывает
+    // свежий сокет одним вызовом (онлайн-путь connectivity-наблюдателя)
+    it('reconnectStoriesSocket force-drops a live-but-backoffing socket and opens a fresh one', async () => {
+        const first = connectStoriesSocket()
+
+        created[0].triggerOpen()
+        await first
+
+        // обрыв: транспорт ушёл в backoff-паузу, ссылка модуля живёт
+        created[0].triggerClose()
+        await clock.tickAsync(500)
+
+        expect(created).to.have.lengthOf(1)
+
+        // обычный коннект упирается в гвард — сокет не меняется
+        connectStoriesSocket()
+
+        expect(created).to.have.lengthOf(1)
+
+        reconnectStoriesSocket()
+
+        // ссылка уронена и транспорт закрыт принудительно: мимо гарда
+        // открылся свежий сокет того же URL
+        expect(created).to.have.lengthOf(2)
+        expect(created[1].url).to.eq(ownStoriesUrl())
+
+        created[1].triggerOpen()
+        await clock.tickAsync(60_000)
+
+        // старый backoff-таймер погашен close(): зомби-сокетов нет
+        expect(created).to.have.lengthOf(2)
     })
 })

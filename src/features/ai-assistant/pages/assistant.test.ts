@@ -5,6 +5,7 @@ import { AssistantPage } from './assistant.ts'
 import { aiAssistantPort } from '../api/index.ts'
 import AiAssistantController from '../controller.ts'
 import { aiAssistantSlice } from '../store.ts'
+import { AI_CHAT_TITLE } from '../../../utils/constants.ts'
 
 async function flushAsync(): Promise<void> {
     await new Promise(resolve => setTimeout(resolve, 0))
@@ -75,6 +76,80 @@ describe('ai assistant page states', () => {
         expect(page.element?.querySelector('[data-testid="ai-no-chats"]')).to.not.exist
     })
 
+    // 2026-10-27-ai-chat-creation (C): пустое состояние получает кнопку
+    // создания ИИ-чата; непустая страница отрисовывается как раньше
+    it('renders the create-chat button in the empty state and wires it to createAiChat', () => {
+        const createAiChat = sinon.stub(AiAssistantController, 'createAiChat').resolves()
+
+        try {
+            const page = render()
+
+            const button = page.element?.querySelector<HTMLButtonElement>('[data-testid="ai-create-chat"]')
+
+            expect(button).to.exist
+            expect(button?.textContent?.trim()).to.eq('Создать чат с ассистентом')
+
+            // сырой button, обработанный делегированным click страницы
+            button?.click()
+
+            expect(createAiChat.calledOnce).to.be.true
+            // 2026-11-06-llm-chat-autotitle: чат ассистента рождается
+            // auto_titled — LLM назовёт его по контексту диалога
+            expect(createAiChat.firstCall.args[0]).to.deep.eq({
+                title: AI_CHAT_TITLE,
+                is_ai: true,
+                auto_titled: true,
+            })
+            expect(AI_CHAT_TITLE).to.eq('AI ассистент')
+
+            page.destroy()
+        } finally {
+            createAiChat.restore()
+        }
+    })
+
+    it('keeps the non-empty page unchanged: no create button with existing AI chats', () => {
+        aiAssistantSlice.setChats([{ id: 3, title: 'AI chat', is_ai: true }])
+
+        const page = render()
+
+        expect(page.element?.querySelector('#ai-chat-select')).to.exist
+        expect(page.element?.querySelector('[data-testid="ai-create-chat"]')).to.not.exist
+
+        page.destroy()
+    })
+
+    it('refreshes the list through loadChats after createAiChat', async () => {
+        const createChat = sinon.stub(aiAssistantPort, 'createChat').resolves()
+        const loadChats = sinon.stub(AiAssistantController, 'loadChats').resolves([])
+
+        try {
+            await AiAssistantController.createAiChat({ title: AI_CHAT_TITLE, is_ai: true })
+
+            expect(createChat.calledOnceWith({ title: AI_CHAT_TITLE, is_ai: true })).to.be.true
+            expect(loadChats.calledOnce).to.be.true
+        } finally {
+            loadChats.restore()
+            createChat.restore()
+        }
+    })
+
+    it('reports a create failure as the error state without refreshing', async () => {
+        const createChat = sinon.stub(aiAssistantPort, 'createChat').rejects(new Error('Создание не удалось'))
+        const loadChats = sinon.stub(AiAssistantController, 'loadChats').resolves([])
+
+        try {
+            await AiAssistantController.createAiChat({ title: AI_CHAT_TITLE, is_ai: true })
+
+            expect(aiAssistantSlice.getAssistant().status).to.eq('error')
+            expect(aiAssistantSlice.getAssistant().error).to.contain('Создание не удалось')
+            expect(loadChats.called).to.be.false
+        } finally {
+            loadChats.restore()
+            createChat.restore()
+        }
+    })
+
     it('shows the typing indicator while searching or typing', () => {
         aiAssistantSlice.setChats([{ id: 3, title: 'AI chat', is_ai: true }])
         const page = render()
@@ -126,8 +201,8 @@ describe('ai assistant page states', () => {
         aiAssistantSlice.setAssistant({
             status: 'success',
             documents: [
-                { document_id: 1, file_id: 7, ordinal: 0, content: 'текст <b>фрагмента</b>', score: 0.9 },
-                { document_id: 2, file_id: 8, ordinal: 1, content: 'второй', score: 0.8 },
+                { document_id: 1, file_id: 7, file_name: 'otpusk.docx', ordinal: 0, content: 'текст <b>фрагмента</b>', score: 0.9 },
+                { document_id: 2, file_id: 8, file_name: 'prikaz.pdf', ordinal: 1, content: 'второй', score: 0.8 },
             ],
         })
 
@@ -135,7 +210,32 @@ describe('ai assistant page states', () => {
 
         expect(cards).to.have.length(2)
         expect(page.element?.innerHTML).to.contain('&lt;b&gt;')
+        expect(page.element?.innerHTML).to.contain('otpusk.docx')
         expect(page.element?.querySelectorAll('.ai-assistant__document-link')).to.have.length(2)
+    })
+
+    // Один файл в топ-к попадает несколькими чанками — карточка одна на
+    // файл, с именем файла в заголовке и сниппетом лучшего чанка
+    it('deduplicates cards by file and titles them with the file name', () => {
+        aiAssistantSlice.setChats([{ id: 3, title: 'AI chat', is_ai: true }])
+        const page = render()
+
+        aiAssistantSlice.setAssistant({
+            status: 'success',
+            documents: [
+                { document_id: 1, file_id: 7, file_name: 'otpusk.docx', ordinal: 0, content: 'лучший чанк', score: 0.9 },
+                { document_id: 1, file_id: 7, file_name: 'otpusk.docx', ordinal: 1, content: 'второй чанк того же файла', score: 0.7 },
+                { document_id: 2, file_id: 8, file_name: '', ordinal: 0, content: 'без имени', score: 0.6 },
+            ],
+        })
+
+        const cards = page.element?.querySelectorAll('[data-testid="ai-document"]')
+
+        expect(cards).to.have.length(2)
+        expect(page.element?.innerHTML).to.contain('otpusk.docx')
+        expect(page.element?.innerHTML).to.contain('лучший чанк')
+        expect(page.element?.innerHTML).to.not.contain('второй чанк того же файла')
+        expect(page.element?.innerHTML).to.contain('Документ #2')
     })
 
     it('preserves the typed query through store-driven re-renders (RV2)', () => {
@@ -166,7 +266,7 @@ describe('ai assistant page states', () => {
 
         aiAssistantSlice.setAssistant({
             status: 'success',
-            documents: [{ document_id: 1, file_id: 7, ordinal: 0, content: 'текст', score: 0.9 }],
+            documents: [{ document_id: 1, file_id: 7, file_name: 'sample.docx', ordinal: 0, content: 'текст', score: 0.9 }],
         })
         expect(page.element?.querySelectorAll('[data-testid="ai-document"]')).to.have.length(1)
 

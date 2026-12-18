@@ -1,4 +1,9 @@
-"""Admin document ingestion and membership-scoped retrieval endpoints."""
+"""Admin document ingestion and shared-library retrieval endpoints.
+
+The document base is common to every user and every AI chat (scope B,
+2026-11-06): retrieval covers ALL ready documents; chat membership is the
+authorization gate for the search endpoint, not a data scope.
+"""
 
 from __future__ import annotations
 
@@ -72,11 +77,12 @@ async def search_documents(
     )
     return [
         DocumentChunkResponse(
-            document_id=chunk.document_id,
-            file_id=chunk.file_id,
-            ordinal=chunk.ordinal,
-            content=chunk.content,
-            score=score,
+            document_id=hit.chunk.document_id,
+            file_id=hit.chunk.file_id,
+            file_name=hit.file_name,
+            ordinal=hit.chunk.ordinal,
+            content=hit.chunk.content,
+            score=hit.score,
         )
-        for chunk, score in results
+        for hit in results
     ]

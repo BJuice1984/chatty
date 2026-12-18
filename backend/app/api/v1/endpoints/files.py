@@ -9,17 +9,30 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File as UploadFileMarker, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db, get_settings
 from app.core.config import Settings
 from app.models.user import User
+from app.repositories.files import FileRepository
 from app.schemas.file import AvatarUploadResponse, FileResponse
 from app.services.chats import ChatService
 from app.services.files import FileService, get_object_storage
+from app.ws.feed import broadcast_feed_message
+from app.ws.hub import hub
 
 
 router = APIRouter(prefix='/files', tags=['files'])
+
+
+class FileUsageResponse(BaseModel):
+    """GET /files/usage shape: the caller's stored-file footprint in one
+    aggregate query. Lives here (not in schemas/file.py) to keep the
+    settings-wave ownership surface minimal — a one-endpoint contract."""
+
+    total_bytes: int
+    file_count: int
 
 
 @router.post('', response_model=FileResponse, status_code=201)
@@ -89,10 +102,68 @@ async def upload_avatar(
 
     if kind == 'chat':
         files.set_chat_avatar(chat, prepared.file)
-    else:
-        files.set_user_avatar(current_user, prepared.file)
+        # 2026-11-07: смена аватара чата — та же система служебных строк и
+        # live-фан-аута, что rename/состав: «X обновил аватар чата» в ленту
+        # событием 'message' + патч-событие 'chat_avatar_updated' (другие
+        # клиенты обновляют плитку/шапку без рефетча списка) — АКТИВНЫМ
+        # участникам; архивный владелец require_owned уже отсёк
+        chats_service = ChatService(db)
+        avatar_event = chats_service.chat_avatar_event(chat_id, current_user.id)
+        avatar = files.avatar_response(prepared.file)
+        await broadcast_feed_message(
+            db, chat_id, avatar_event, current_user.id,
+            chats_service.active_member_ids(chat_id),
+        )
+        await hub.broadcast(
+            chat_id,
+            {'type': 'chat_avatar_updated', 'content': {'chat_id': chat_id, 'avatar': avatar.avatar_url}},
+            active_user_ids=chats_service.active_member_ids(chat_id),
+        )
+        return avatar
 
-    return files.avatar_response(prepared.file)
+    files.set_user_avatar(current_user, prepared.file)
+
+    # 2026-11-09: смена аватара пользователя — патч-событие
+    # 'user_avatar_updated' АКТИВНЫМ участникам каждого чата пользователя
+    # (узор chat_avatar_updated, но БЕЗ kind-строки в ленту: личный аватар —
+    # не событие чата). Другие клиенты патчат состав открытого чата
+    # (контейнер участников и плашки автора) и карточки списка; загружающий
+    # клиент тоже получает событие — его сокеты живут, пока открыта вкладка.
+    avatar = files.avatar_response(prepared.file)
+    chats_service = ChatService(db)
+
+    for chat, left_at in chats_service.list_for_user(current_user.id):
+        if left_at is not None:
+            continue
+
+        await hub.broadcast(
+            chat.id,
+            {
+                'type': 'user_avatar_updated',
+                'content': {
+                    'chat_id': chat.id,
+                    'user_id': current_user.id,
+                    'avatar': avatar.avatar_url,
+                },
+            },
+            active_user_ids=chats_service.active_member_ids(chat.id),
+        )
+
+    return avatar
+
+
+@router.get('/usage', response_model=FileUsageResponse)
+async def files_usage(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> FileUsageResponse:
+    """The caller's storage footprint: every file row they uploaded (chat
+    attachments and global media alike) in one SUM/COUNT. The literal
+    'usage' segment cannot collide with the int routes — the only GET
+    pattern is the two-segment /{file_id}/download, so no path parameter
+    ever sees the literal."""
+    total_bytes, file_count = FileRepository(db).user_usage(current_user.id)
+    return FileUsageResponse(total_bytes=total_bytes, file_count=file_count)
 
 
 @router.get('/{file_id}/download')

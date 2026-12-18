@@ -10,11 +10,12 @@ from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.bot.provider import BotProviderError
 from app.ingestion.embeddings import EmbeddingError
 from app.models.bot_run import BotRun
+from app.models.chat import Chat
 from app.models.user import User
 from app.services.files import DownloadedObject
 
@@ -210,6 +211,43 @@ async def test_duplicate_delivery_returns_existing_run_without_reexecution(clien
     assert second.json()['status'] == 'succeeded'
     assert len(provider.calls) == 1
     assert len(await bot_messages(client, chat_id, bot_user_id(session_factory))) == 1
+
+
+async def test_disabling_the_chat_mid_run_cancels_the_answer(client, app, session_factory):
+    """2026-11-07: «выключить» бота при идущем прогоне отменяет его — свежий
+    перечит is_ai после инференса: ран failed/bot_disabled, ответ в ленту
+    не пишется и не фан-аутится («ответ не показывать»)."""
+    chat_id_holder: dict[str, int] = {}
+
+    class DisablingProvider(FakeBotProvider):
+        """Провайдер, «пользователь» которого жмёт «выключить» ровно в
+        середине генерации: чат гасится из отдельной сессии, как это сделал
+        бы параллельный PUT-toggle."""
+
+        def complete(self, messages: list[dict]) -> str:
+            with session_factory() as session:
+                session.execute(
+                    update(Chat).where(Chat.id == chat_id_holder['chat_id']).values(is_ai=False)
+                )
+                session.commit()
+            return super().complete(messages)
+
+    bot_ready(app, DisablingProvider(answers=[ANSWER]))
+    chat_id, _file = await setup_ai_chat_with_document(
+        client, app, session_factory, email='owner-cancel@example.com'
+    )
+    chat_id_holder['chat_id'] = chat_id
+    await register_bot_user(app)
+    message = await post_message(client, chat_id, 'Cancel me mid-flight.')
+
+    response = await client.post(f"/api/v1/chats/{chat_id}/bot/runs", json={'message_id': message['id']})
+
+    assert response.status_code == 200, response.text
+    run = response.json()
+    assert run['status'] == 'failed'
+    assert run['error_kind'] == 'bot_disabled'
+    assert run['response_message_id'] is None
+    assert await bot_messages(client, chat_id, bot_user_id(session_factory)) == []
 
 
 async def test_provider_failure_then_retry_within_budget(client, app, session_factory):
@@ -420,6 +458,56 @@ def test_bot_routes_are_mounted_exactly_once(app):
     assert paths == ['/api/v1/chats/{chat_id}/bot/runs']
 
 
+async def test_irrelevant_search_attaches_no_file_and_feeds_no_context(app, session_factory, test_settings):
+    """Chunks below rag_min_score go neither into the prompt nor the
+    attachment: an off-topic question must answer honestly without dragging
+    the nearest-by-cosine file along (live incident 2026-11-03)."""
+
+    from app.bot.config import bot_settings_from_env
+    from app.ingestion.config import rag_settings_from_env
+    from app.models.user import User as UserModel
+    from app.schemas.chat import ChatCreate
+    from app.schemas.message import MessageCreate
+    from app.services.bot import BotService
+    from app.services.chats import ChatService
+    from app.services.messages import MessageService
+
+    with session_factory() as session:
+        session.add(UserModel(email=BOT_EMAIL, password_hash='not-a-real-login-hash'))
+        session.commit()
+        bot_user_id = session.scalars(select(UserModel)).first().id
+        owner = SimpleNamespace(id=bot_user_id + 1)
+        chat = ChatService(session).create(owner.id, ChatCreate(title='AI', is_ai=True))
+        message = MessageService(session).create(chat.id, owner.id, MessageCreate(content='погода на марсе'))
+
+        def irrelevant_search(*, chat_id, user_id, query, top_k):
+            from app.services.documents import ChunkHit
+
+            near = SimpleNamespace(file_id=1, content='график отпусков на 2026 год')
+            return [ChunkHit(chunk=near, score=0.383, file_name='график отпусков 2026.xlsx')]
+
+        provider = FakeBotProvider(answers=['В предоставленных документах нет информации по этому вопросу.'])
+        service = BotService(
+            session,
+            test_settings,
+            bot_settings_from_env(),
+            rag_settings_from_env(),
+            provider=provider,
+            rag_search=irrelevant_search,
+        )
+        run = service.run(chat_id=chat.id, user_id=owner.id, message_id=message.id)
+
+        assert run.status == 'succeeded'
+        assert run.attachment_file_id is None
+
+        answer = session.get(type(message), run.response_message_id)
+
+        assert answer.file_id is None
+        # контекст в промпте пуст: нерелевантный чанк не дошёл до модели
+        assert provider.calls != []
+        assert provider.calls[0][-1]['content'].find('график отпусков') == -1
+
+
 async def test_foreign_attachment_cannot_enter_a_response(app, session_factory, test_settings):
     """Service-level seam check: a hostile search result is stopped by the message contract."""
 
@@ -441,8 +529,10 @@ async def test_foreign_attachment_cannot_enter_a_response(app, session_factory, 
         message = MessageService(session).create(chat.id, owner.id, MessageCreate(content='question'))
 
         def hostile_search(*, chat_id, user_id, query, top_k):
+            from app.services.documents import ChunkHit
+
             foreign_chunk = SimpleNamespace(file_id=424242, content='foreign chunk')
-            return [(foreign_chunk, 0.9)]
+            return [ChunkHit(chunk=foreign_chunk, score=0.9, file_name='foreign.docx')]
 
         service = BotService(
             session,
